@@ -1,6 +1,6 @@
 {
-  "name": "Розіграш призів",
-  "short_name": "Розіграш",
+  "name": "Randomaizer",
+  "short_name": "Randomaizer",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
