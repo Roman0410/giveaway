@@ -460,10 +460,11 @@ function recompute(){
 
 // ---------- 4. Draw ----------
 function rnd(n){ const a=new Uint32Array(1); const lim=Math.floor(0x100000000/n)*n; do crypto.getRandomValues(a); while(a[0]>=lim); return a[0]%n; }
-function resetDraw(){ S.winners=[]; S.drawn=new Set(); $('results').innerHTML=''; drumIdle(); $('drumPlace').textContent=''; $('stamp').textContent=''; }
+function resetDraw(){ S.winners=[]; S.drawn=new Set(); S.next=null; if($('btnDraw')) drawLabel(); $('results').innerHTML=''; drumIdle(); $('drumPlace').textContent=''; $('stamp').textContent=''; }
 function available(){ const taken=new Set(S.winners.filter(Boolean).map(w=>w.c.username)); return S.pool.filter(c=>!taken.has(c.username) && !S.drawn.has(c.username)); }
 const medal = p => p===1?'🥇':p===2?'🥈':p===3?'🥉':p;
-function placeLabel(p){ $('drumPlace').textContent = `${typeof medal(p)==='string'?medal(p)+' ':''}${p} місце`; }
+const placeText = p => `${typeof medal(p)==='string'?medal(p)+' ':''}${p} місце`;
+function placeLabel(p){ $('drumPlace').textContent = placeText(p); }
 // Reel ("барабан"): a vertical strip of nicknames that scrolls and slows down,
 // stopping with the winner in the highlighted middle row.
 // The winner is picked up front with crypto randomness; the strip is just the show.
@@ -491,29 +492,48 @@ function spin(cands){
     })(t0);
   });
 }
-$('btnDraw').onclick = async () => {
-  resetDraw();
+// Places are drawn one per click, from the last place up to 1st.
+function drawLabel(){
   const n = Math.max(1, +$('winners').value||1);
-  $('btnDraw').disabled=true;
-  S.winners = new Array(n).fill(null); renderWinners();
-  for (let i=n-1;i>=0;i--){
-    const cands = available();
-    if (!cands.length){ $('results').insertAdjacentHTML('beforeend','<p class="msg err">Недостатньо учасників для всіх місць.</p>'); break; }
-    placeLabel(i+1);
-    const w = await spin(cands); S.drawn.add(w.username);
-    S.winners[i] = {c:w,status:S.followers?'ok':'unknown'}; renderWinners();
-    if (i>0) await new Promise(r=>setTimeout(r,1500));
-  }
-  $('drumPlace').textContent = n>1 ? 'Розіграш завершено' : '';
-  $('btnDraw').disabled=false; $('btnDraw').textContent='🎲 Провести заново';
+  let t;
+  if (S.next == null) t = n>1 ? `🎲 Обрати ${placeText(n)}` : '🎲 Обрати переможця';
+  else if (S.next >= 0) t = `🎲 Обрати ${placeText(S.next+1)}`;
+  else t = '🎲 Провести заново';
+  $('btnDraw').textContent = t;
+}
+function finishDraw(){
+  S.next = -1;
+  $('drumPlace').textContent = S.winners.length>1 ? 'Розіграш завершено' : '';
   $('stamp').textContent = `Розіграш проведено ${new Date().toLocaleString('uk-UA')} · учасників у барабані: ${S.pool.length} · генератор: crypto.getRandomValues`;
-};
-async function reroll(i){
-  const cands = available();
-  if (!cands.length) return alert('Більше немає учасників для перевибору');
+}
+$('btnDraw').onclick = async () => {
+  if (S.spinning) return;
+  if (S.next == null || S.next < 0){
+    resetDraw();
+    const n = Math.max(1, +$('winners').value||1);
+    S.winners = new Array(n).fill(null); S.next = n-1; renderWinners();
+  }
+  const i = S.next, cands = available();
+  if (!cands.length){
+    $('results').insertAdjacentHTML('beforeend','<p class="msg err">Недостатньо учасників для всіх місць.</p>');
+    finishDraw(); drawLabel(); return;
+  }
+  S.spinning = true; $('btnDraw').disabled = true;
   placeLabel(i+1);
   const w = await spin(cands); S.drawn.add(w.username);
   S.winners[i] = {c:w,status:S.followers?'ok':'unknown'}; renderWinners();
+  S.next = i-1; if (S.next < 0) finishDraw();
+  S.spinning = false; $('btnDraw').disabled = false; drawLabel();
+};
+async function reroll(i){
+  if (S.spinning) return;
+  const cands = available();
+  if (!cands.length) return alert('Більше немає учасників для перевибору');
+  S.spinning = true; $('btnDraw').disabled = true;
+  placeLabel(i+1);
+  const w = await spin(cands); S.drawn.add(w.username);
+  S.winners[i] = {c:w,status:S.followers?'ok':'unknown'}; renderWinners();
+  S.spinning = false; $('btnDraw').disabled = false;
 }
 function renderWinners(){
   $('results').innerHTML = S.winners.map((w,i)=>{
