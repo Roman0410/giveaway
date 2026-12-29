@@ -244,9 +244,25 @@ function msg(id, text, cls){ const e=$(id); e.textContent=text; e.className='msg
 async function getJSON(url){
   const r = await fetch(url);
   const j = await r.json().catch(()=>({}));
-  if (j.error) throw new Error(j.error.message || 'Помилка API');
-  if (!r.ok) throw new Error('HTTP '+r.status);
+  if (j.error || !r.ok){
+    const e = new Error((j.error && j.error.message) || 'HTTP '+r.status);
+    // temporary API failures and rate limits: worth another try
+    e.retry = r.status>=500 || r.status===429 || !!(j.error && (j.error.is_transient || [1,2,4,17,32,613,80002].includes(j.error.code)));
+    throw e;
+  }
   return j;
+}
+const RETRY_WAITS = [2,5,15,30,60];
+async function getJSONRetry(url, onWait){
+  for (let i=0;;i++){
+    try{ return await getJSON(url); }
+    catch(e){
+      const temporary = e.retry || e instanceof TypeError; // TypeError = network failure
+      if (!temporary || i >= RETRY_WAITS.length) throw e;
+      if (onWait) onWait(RETRY_WAITS[i]);
+      await new Promise(res=>setTimeout(res, RETRY_WAITS[i]*1000));
+    }
+  }
 }
 function apiUrl(path, params){
   const u = new URL(S.base + path);
@@ -254,14 +270,18 @@ function apiUrl(path, params){
   u.searchParams.set('access_token', $('token').value.trim());
   return u.toString();
 }
-async function fetchAll(path, params, max=5000){
-  let url = apiUrl(path, params), out = [];
-  while (url && out.length < max){
-    const j = await getJSON(url);
-    out.push(...(j.data||[]));
-    url = j.paging && j.paging.next;
+// Follows paging to the very end: a partial list would silently leave people out of the draw.
+async function fetchAll(path, params, onPage, onWait){
+  let url = apiUrl(path, params); const out = new Map();
+  while (url){
+    const j = await getJSONRetry(url, onWait && (sec=>onWait(sec, out.size)));
+    (j.data||[]).forEach(x=>out.set(x.id, x));
+    const next = (j.paging && j.paging.next) || null;
+    if (next === url) throw new Error('Instagram повторює ту саму сторінку, список неповний');
+    url = next;
+    if (onPage) onPage([...out.values()]);
   }
-  return out;
+  return [...out.values()];
 }
 
 // ---------- 1. Connect ----------
@@ -282,7 +302,7 @@ $('btnConnect').onclick = async () => {
         const ig = await getJSON(apiUrl('/'+igId,{fields:'id,username'}));
         S.owner = norm(ig.username); S.mediaPath = '/'+ig.id+'/media';
       } else {
-        const pages = await fetchAll('/me/accounts',{fields:'name,instagram_business_account{id,username}'});
+        const pages = await fetchAll('/me/accounts',{fields:'id,name,instagram_business_account{id,username}'});
         const p = pages.find(p=>p.instagram_business_account);
         if (!p) throw new Error('Не знайдено Instagram-акаунт у ваших сторінках Facebook. Вкажіть ID Instagram-акаунта в полі нижче (доступ через бізнес-портфоліо не показується автоматично).');
         S.owner = norm(p.instagram_business_account.username);
@@ -355,17 +375,32 @@ $('postUrl').oninput = async () => {
 
 // ---------- 2. Comments ----------
 $('btnComments').onclick = async () => {
+  if (S.loading) return;
+  const id = S.mediaId, m = S.media.find(m=>m.id===id), total = m && m.comments_count;
+  const btn = $('btnComments'), label = btn.textContent;
+  S.loading = true; btn.disabled = true; btn.textContent = 'Завантажую…';
+  // no drawing from an old or half-loaded list
+  $('secRules').classList.add('hidden'); $('secDraw').classList.add('hidden');
+  let n = 0;
+  const progress = () => `Завантажено ${n}${total ? ' з '+total : ''}`;
+  const samePost = () => { if (S.mediaId !== id) throw new Error('під час завантаження обрано інший пост. Натисніть «Завантажити коментарі» ще раз'); };
   msg('msgPost','Завантажую коментарі…');
   try{
-    const list = await fetchAll('/'+S.mediaId+'/comments',{fields:'id,text,username,timestamp,replies{id,text,username,timestamp}',limit:50});
+    const list = await fetchAll('/'+id+'/comments',{fields:'id,text,username,timestamp,replies{id,text,username,timestamp}',limit:50},
+      cs => { samePost(); n = cs.reduce((k,c)=>k+1+((c.replies&&c.replies.data)||[]).length, 0); msg('msgPost', progress()+'… Не закривайте сторінку.'); },
+      sec => msg('msgPost', `${progress()}. Instagram тимчасово не відповідає, повторю через ${sec} с…`));
+    samePost();
     S.comments = [];
     list.forEach(c=>{
       S.comments.push({id:c.id,username:norm(c.username),text:c.text||'',ts:c.timestamp,reply:false});
       ((c.replies&&c.replies.data)||[]).forEach(r=>S.comments.push({id:r.id,username:norm(r.username),text:r.text||'',ts:r.timestamp,reply:true}));
     });
-    msg('msgPost','Завантажено коментарів: '+S.comments.length,'ok');
+    const got = S.comments.length;
+    if (total && got < total*0.97) msg('msgPost',`⚠️ Instagram віддав ${got} з ${total} коментарів. Решта може бути прихована, видалена або в довгих гілках відповідей. Перевірте перед розіграшем.`,'err');
+    else msg('msgPost',`Завантажено коментарів: ${got}`+(total && got<total ? ` (Instagram показує ${total}: різниця може бути через приховані коментарі та відповіді)` : ''),'ok');
     showRules();
-  }catch(e){ msg('msgPost','Помилка: '+e.message,'err'); }
+  }catch(e){ msg('msgPost',`Помилка: ${e.message}. ${n ? progress()+', список неповний, тому розіграш недоступний.' : ''}`,'err'); }
+  finally{ S.loading = false; btn.textContent = label; btn.disabled = !S.mediaId; }
 };
 
 // ---------- Manual / demo ----------
