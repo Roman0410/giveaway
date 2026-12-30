@@ -431,21 +431,20 @@ $('btnComments').onclick = async () => {
   try{
     const info = await getJSONRetry(apiUrl('/'+id,{fields:'comments_count'}), wait);
     if (info.comments_count != null) total = info.comments_count;
-    let stopped = '';
+    let stopped = false;
     for (let pass=1; pass<=MAX_PASSES; pass++){
       const before = all.size;
       try{ await runPass(pass); }
-      catch(e){ if (pass === 1 || S.mediaId !== id) throw e; stopped = e.message; break; }
+      catch(e){ if (pass === 1 || S.mediaId !== id) throw e; stopped = true; break; }
       if (all.size >= total || (pass > 1 && all.size === before)) break;
     }
     active = false;
     S.comments = [...all.values()];
     const missing = Math.max(0, (total||0) - all.size), notes = [progress()+'.'];
-    if (missing) notes.push(`Бракує ${missing}: Instagram їх не віддав, вони можуть бути приховані або видалені.`);
-    if (failed.size) notes.push(`Не вдалося прочитати відповіді до ${failed.size} коментарів.`);
-    if (stopped) notes.push(`Повторна перевірка зупинилась: ${stopped}. Натисніть «Завантажити коментарі» ще раз, щоб продовжити.`);
-    const warn = missing > total*0.03 || failed.size || stopped;
-    msg('msgPost', (warn ? '⚠️ ' : '')+notes.join(' ')+(warn ? ' Перевірте перед розіграшем.' : ''), warn ? 'err' : 'ok');
+    if (missing) notes.push(`Недоступні через Instagram: ${missing}.`);
+    if (failed.size) notes.push(`Коментарів без перевірених відповідей: ${failed.size}.`);
+    if (stopped) notes.push('Щоб дозавантажити ще, натисніть «Завантажити коментарі» знову.');
+    msg('msgPost', notes.join(' '), notes.length > 1 ? '' : 'ok');
     showRules();
   }catch(e){
     active = false;
