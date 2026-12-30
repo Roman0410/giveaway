@@ -242,12 +242,12 @@ const norm = u => String(u||'').trim().replace(/^@/,'').toLowerCase();
 function msg(id, text, cls){ const e=$(id); e.textContent=text; e.className='msg'+(cls?' '+cls:''); }
 
 async function getJSON(url){
-  const r = await fetch(url);
-  const j = await r.json().catch(()=>({}));
-  if (j.error || !r.ok){
-    const e = new Error((j.error && j.error.message) || 'HTTP '+r.status);
+  const r = await fetch(url, {signal:AbortSignal.timeout(30000)});
+  const body = await r.json().catch(()=>null), j = body || {};
+  if (!body || j.error || !r.ok){
+    const e = new Error((j.error && j.error.message) || (r.ok ? 'неповна відповідь Instagram' : 'HTTP '+r.status));
     // temporary API failures and rate limits: worth another try
-    e.retry = r.status>=500 || r.status===429 || !!(j.error && (j.error.is_transient || [1,2,4,17,32,613,80002].includes(j.error.code)));
+    e.retry = !body || r.status>=500 || r.status===429 || !!(j.error && (j.error.is_transient || [1,2,4,17,32,613,80002].includes(j.error.code)));
     e.code = j.error && j.error.code;
     throw e;
   }
@@ -258,7 +258,7 @@ async function getJSONRetry(url, onWait){
   for (let i=0;;i++){
     try{ return await getJSON(url); }
     catch(e){
-      const temporary = e.retry || e instanceof TypeError; // TypeError = network failure
+      const temporary = e.retry || e instanceof TypeError || e.name === 'TimeoutError'; // TypeError = network failure
       if (!temporary || i >= RETRY_WAITS.length) throw e;
       if (onWait) onWait(RETRY_WAITS[i]);
       await new Promise(res=>setTimeout(res, RETRY_WAITS[i]*1000));
@@ -273,10 +273,12 @@ function apiUrl(path, params){
 }
 // Follows paging to the very end: a partial list would silently leave people out of the draw.
 async function fetchAll(path, params, onPage, onWait){
-  let url = apiUrl(path, params); const out = new Map();
-  while (url){
+  let url = apiUrl(path, params), idle = 0; const out = new Map();
+  while (url && idle < 10){
+    const before = out.size;
     const j = await getJSONRetry(url, onWait && (sec=>onWait(sec, out.size)));
     (j.data||[]).forEach(x=>out.set(x.id, x));
+    idle = out.size > before ? 0 : idle+1;
     const next = (j.paging && j.paging.next) || null;
     if (next === url) throw new Error('Instagram повторює ту саму сторінку, список неповний');
     url = next;
@@ -375,7 +377,7 @@ $('postUrl').oninput = async () => {
 };
 
 // ---------- 2. Comments ----------
-const COMMENT_FIELDS = 'id,text,username,timestamp', MAX_PASSES = 4, REPLY_WORKERS = 5;
+const COMMENT_FIELDS = 'id,text,username,timestamp', MAX_PASSES = 3, REPLY_WORKERS = 5, REPLY_SAMPLE = 200;
 async function loadReplies(parents, failed, onPage, onWait){
   let i = 0;
   const worker = async () => {
@@ -412,19 +414,28 @@ $('btnComments').onclick = async () => {
   const wait = sec => show(`${progress()}. Instagram тимчасово не відповідає, повторю через ${sec} с…`);
   const samePost = () => { if (S.mediaId !== id) throw new Error('під час завантаження обрано інший пост. Натисніть «Завантажити коментарі» ще раз'); };
   const runPass = async pass => {
-    stage = `Прохід ${pass}: коментарі`; step();
+    const title = `Прохід ${pass} з ${MAX_PASSES}`; let scanned = 0;
+    stage = `${title}: коментарі`; step();
     const list = await fetchAll('/'+id+'/comments',{fields:`${COMMENT_FIELDS},replies{${COMMENT_FIELDS}}`,limit:50}, page => {
       samePost();
       page.forEach(c=>{ add(c,false); ((c.replies&&c.replies.data)||[]).forEach(r=>add(r,true)); });
-      step();
+      scanned += page.length; stage = `${title}: переглянуто ${scanned} коментарів`; step();
     }, wait);
-    const parents = list.filter(c => c.replies || (pass > 1 && !checked.has(c.id)));
-    await loadReplies(parents, failed, (page, done) => {
-      samePost();
-      page.forEach(r=>add(r,true));
-      stage = `Прохід ${pass}: відповіді, гілка ${done} з ${parents.length}`; step();
-    }, wait);
-    parents.forEach(c=>checked.add(c.id));
+    const readReplies = async parents => {
+      await loadReplies(parents, failed, (page, done) => {
+        samePost();
+        page.forEach(r=>add(r,true));
+        stage = `${title}: перевірено відповідей ${done} з ${parents.length}`; step();
+      }, wait);
+      parents.forEach(c=>checked.add(c.id));
+    };
+    await readReplies(list.filter(c=>c.replies));
+    if (pass > 1){
+      const silent = list.filter(c=>!checked.has(c.id)), every = Math.ceil(silent.length/REPLY_SAMPLE), before = all.size;
+      await readReplies(silent.filter((c,i)=>i%every===0));
+      if (all.size > before) await readReplies(silent.filter(c=>!checked.has(c.id)));
+      silent.forEach(c=>checked.add(c.id));
+    }
     samePost();
   };
   msg('msgPost','Завантажую коментарі…');
