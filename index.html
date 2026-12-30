@@ -186,6 +186,7 @@ td.t{word-break:break-word;max-width:340px}
   <div class="row" style="justify-content:center"><button id="btnMore" class="hidden">Показати ще</button></div>
   <div class="row">
     <button class="pri" id="btnComments" disabled>Завантажити коментарі</button>
+    <button id="btnRecheck" class="hidden">Перевірити ще раз</button>
   </div>
   <div class="msg" id="msgPost"></div>
 </section>
@@ -313,7 +314,7 @@ $('btnConnect').onclick = async () => {
       }
     }
     msg('msgConnect','Підключено: @'+S.owner+'. Завантажую пости…','ok');
-    S.media = []; S.shown = 0; S.mediaId = null; S.loaded = new Map();
+    S.media = []; S.shown = 0; S.mediaId = null;
     S.mediaNext = apiUrl(S.mediaPath,{fields:'id,caption,permalink,timestamp,media_type,media_url,thumbnail_url,comments_count',limit:24});
     $('secPost').classList.remove('hidden');
     await showMore();
@@ -353,7 +354,7 @@ function selectMedia(id){
   S.mediaId = id;
   $('media').querySelectorAll('.m').forEach(el=>el.classList.toggle('sel', el.dataset.id===id));
   const m = S.media.find(m=>m.id===id); if (m && m.permalink) $('postUrl').value = m.permalink;
-  $('btnComments').disabled = false;
+  $('btnComments').disabled = false; syncRecheck();
 }
 let lastCode = null;
 $('postUrl').oninput = async () => {
@@ -371,98 +372,117 @@ $('postUrl').oninput = async () => {
   if (i >= 0){
     if (i >= S.shown){ const step = gridCols(); S.shown = Math.ceil((i+1)/step)*step; }
     S.mediaId = S.media[i].id; renderMedia(); selectMedia(S.mediaId); msg('msgPost','');
-  } else { S.mediaId=null; $('btnComments').disabled=true;
+  } else { S.mediaId=null; $('btnComments').disabled=true; syncRecheck();
     $('media').querySelectorAll('.m').forEach(el=>el.classList.remove('sel'));
     if (code) msg('msgPost','Пост не знайдено серед публікацій вашого акаунта','err'); }
 };
 
 // ---------- 2. Comments ----------
-const COMMENT_FIELDS = 'id,text,username,timestamp', MAX_PASSES = 3, REPLY_WORKERS = 5, REPLY_SAMPLE = 200;
-async function loadReplies(parents, failed, onPage, onWait){
-  let i = 0;
+const COMMENT_FIELDS = 'id,text,username,timestamp', REPLY_WORKERS = 2, TAIL_WAITS = [5,15,30];
+const bareUrl = url => { const u = new URL(url); u.searchParams.delete('access_token'); return u.toString(); };
+const signedUrl = url => { const u = new URL(url); u.searchParams.set('access_token', $('token').value.trim()); return u.toString(); };
+const afterCursor = o => (o && o.paging && o.paging.cursors && o.paging.cursors.after) || null;
+const hasMoreReplies = r => !!r && ((r.data||[]).length >= 25 || !!(r.paging && r.paging.next) || !!afterCursor(r));
+function syncRecheck(){ const run = S.loaded.get(S.mediaId); $('btnRecheck').classList.toggle('hidden', S.loading || !(run && run.complete)); }
+async function loadReplies(run, onPage, onWait){
+  const ids = [...run.queue], count = ids.length; let done = 0;
   const worker = async () => {
-    while (i < parents.length){
-      const id = parents[i++].id;
+    while (ids.length){
+      const id = ids.shift();
       try{
-        await fetchAll('/'+id+'/replies',{fields:COMMENT_FIELDS,limit:50}, page=>onPage(page, i), onWait);
-        failed.delete(id);
+        await fetchAll('/'+id+'/replies',{fields:COMMENT_FIELDS,limit:50}, page=>onPage(page, done, count), onWait);
+        run.failed.delete(id);
       }catch(e){
-        if (e.code !== 100){ i = parents.length; throw e; }
-        failed.add(id);
+        if (e.code !== 100){ ids.length = 0; throw e; }
+        run.failed.add(id);
       }
+      run.queue.delete(id); done++;
     }
   };
   await Promise.all(Array.from({length:REPLY_WORKERS}, worker));
 }
-$('btnComments').onclick = async () => {
+async function loadComments(recheck){
   if (S.loading) return;
   const id = S.mediaId, m = S.media.find(m=>m.id===id);
   const btn = $('btnComments'), label = btn.textContent;
-  S.loading = true; btn.disabled = true; btn.textContent = 'Завантажую…';
+  S.loading = true; btn.disabled = true; btn.textContent = 'Завантажую…'; syncRecheck();
   // no drawing from an old or half-loaded list
   $('secRules').classList.add('hidden'); $('secDraw').classList.add('hidden');
-  if (!S.loaded.has(id)) S.loaded.set(id, new Map());
-  const all = S.loaded.get(id), checked = new Set(), failed = new Set();
-  let total = m && m.comments_count, stage = '', active = true;
+  const first = bareUrl(apiUrl('/'+id+'/comments',{fields:`${COMMENT_FIELDS},replies{${COMMENT_FIELDS}}`,limit:50}));
+  let run = S.loaded.get(id), resumed = !!run && run.unfinished;
+  if (!run || (!resumed && !recheck)) S.loaded.set(id, run = {all:new Map(), failed:new Set(), complete:false});
+  const restart = () => Object.assign(run, {unfinished:true, url:first, after:null, seen:new Set(), queue:new Set(), idle:0});
+  if (!resumed) restart();
+  const all = run.all;
+  let total = m && m.comments_count, stage = 'Завантажую коментарі', active = true;
   const add = (c, reply) => all.set(c.id, {id:c.id,username:norm(c.username),text:c.text||'',ts:c.timestamp,reply});
   const progress = () => {
     let replies = 0; all.forEach(c=>{ if (c.reply) replies++; });
     return `Коментарів верхнього рівня: ${all.size-replies}, відповідей: ${replies}, разом ${all.size}${total ? ' з '+total : ''}`;
   };
   const show = text => { if (active) msg('msgPost', text); };
-  const step = () => show(`${stage}. ${progress()}. Не закривайте сторінку.`);
+  const step = text => { stage = text || stage; show(`${stage}. ${progress()}. Не закривайте сторінку.`); };
   const wait = sec => show(`${progress()}. Instagram тимчасово не відповідає, повторю через ${sec} с…`);
   const samePost = () => { if (S.mediaId !== id) throw new Error('під час завантаження обрано інший пост. Натисніть «Завантажити коментарі» ще раз'); };
-  const runPass = async pass => {
-    const title = `Прохід ${pass} з ${MAX_PASSES}`; let scanned = 0;
-    stage = `${title}: коментарі`; step();
-    const list = await fetchAll('/'+id+'/comments',{fields:`${COMMENT_FIELDS},replies{${COMMENT_FIELDS}}`,limit:50}, page => {
-      samePost();
-      page.forEach(c=>{ add(c,false); ((c.replies&&c.replies.data)||[]).forEach(r=>add(r,true)); });
-      scanned += page.length; stage = `${title}: переглянуто ${scanned} коментарів`; step();
-    }, wait);
-    const readReplies = async parents => {
-      await loadReplies(parents, failed, (page, done) => {
-        samePost();
-        page.forEach(r=>add(r,true));
-        stage = `${title}: перевірено відповідей ${done} з ${parents.length}`; step();
-      }, wait);
-      parents.forEach(c=>checked.add(c.id));
-    };
-    await readReplies(list.filter(c=>c.replies));
-    if (pass > 1){
-      const silent = list.filter(c=>!checked.has(c.id)), every = Math.ceil(silent.length/REPLY_SAMPLE), before = all.size;
-      await readReplies(silent.filter((c,i)=>i%every===0));
-      if (all.size > before) await readReplies(silent.filter(c=>!checked.has(c.id)));
-      silent.forEach(c=>checked.add(c.id));
-    }
-    samePost();
+  const take = j => {
+    const before = run.seen.size;
+    (j.data||[]).forEach(c=>{
+      run.seen.add(c.id); add(c,false);
+      ((c.replies&&c.replies.data)||[]).forEach(r=>add(r,true));
+      if (hasMoreReplies(c.replies)) run.queue.add(c.id);
+    });
+    run.idle = run.seen.size > before ? 0 : run.idle+1;
+    run.after = afterCursor(j) || run.after;
+    run.url = j.paging && j.paging.next && run.idle < 10 ? bareUrl(j.paging.next) : null;
+    step(`Переглянуто ${run.seen.size} коментарів`);
   };
-  msg('msgPost','Завантажую коментарі…');
+  const readList = async () => {
+    while (run.url){
+      let j;
+      try{ j = await getJSONRetry(signedUrl(run.url), wait); }
+      catch(e){
+        if (!resumed || run.url === first || ![1,100].includes(e.code)) throw e;
+        restart(); resumed = false; continue;
+      }
+      resumed = false; samePost(); take(j);
+    }
+  };
+  const readTail = async () => {
+    const url = new URL(first); url.searchParams.set('after', run.after);
+    for (const sec of TAIL_WAITS){
+      step(`Список закінчився зарано, пробую продовжити через ${sec} с`);
+      await new Promise(res=>setTimeout(res, sec*1000)); samePost();
+      const j = await getJSON(signedUrl(url)).catch(()=>({})); samePost();
+      if ((j.data||[]).some(c=>!run.seen.has(c.id))){ take(j); return true; }
+    }
+    return false;
+  };
+  const finish = (notes, cls) => { S.comments = [...all.values()]; msg('msgPost', [progress()+'.', ...notes].join(' '), cls); showRules(); };
+  step();
   try{
     const info = await getJSONRetry(apiUrl('/'+id,{fields:'comments_count'}), wait);
     if (info.comments_count != null) total = info.comments_count;
-    let stopped = false;
-    for (let pass=1; pass<=MAX_PASSES; pass++){
-      const before = all.size;
-      try{ await runPass(pass); }
-      catch(e){ if (pass === 1 || S.mediaId !== id) throw e; stopped = true; break; }
-      if (all.size >= total || (pass > 1 && all.size === before)) break;
-    }
-    active = false;
-    S.comments = [...all.values()];
-    const missing = Math.max(0, (total||0) - all.size), notes = [progress()+'.'];
-    if (missing) notes.push(`Недоступні через Instagram: ${missing}.`);
-    if (failed.size) notes.push(`Коментарів без перевірених відповідей: ${failed.size}.`);
-    if (stopped) notes.push('Щоб дозавантажити ще, натисніть «Завантажити коментарі» знову.');
-    msg('msgPost', notes.join(' '), notes.length > 1 ? '' : 'ok');
-    showRules();
+    do {
+      await readList();
+      await loadReplies(run, (page, done, count) => {
+        samePost(); page.forEach(r=>add(r,true)); step(`Довантажую відповіді: гілка ${done+1} з ${count}`);
+      }, wait);
+    } while (all.size < total*0.97 && run.after && await readTail());
+    samePost();
+    active = false; run.unfinished = false; run.complete = true;
+    const notes = [];
+    if (all.size < total) notes.push(`Не отримано ${total-all.size}: список може бути неповним.`);
+    if (run.failed.size) notes.push(`Коментарів без перевірених відповідей: ${run.failed.size}.`);
+    finish(notes, notes.length ? '' : 'ok');
   }catch(e){
     active = false;
-    msg('msgPost',`Помилка: ${e.message}. ${all.size ? progress()+'. Список неповний, тому розіграш недоступний. Завантажене збережено: натисніть «Завантажити коментарі» ще раз, щоб продовжити.' : ''}`,'err');
+    if (run.complete && S.mediaId === id) finish([`Повторну перевірку перервано: ${e.message}. Натисніть «Перевірити ще раз», щоб продовжити.`], '');
+    else msg('msgPost',`Помилка: ${e.message}. ${all.size ? progress()+'. Список неповний, тому розіграш недоступний. Завантажене збережено: натисніть «Завантажити коментарі» ще раз, щоб продовжити.' : ''}`,'err');
   }
-  finally{ S.loading = false; btn.textContent = label; btn.disabled = !S.mediaId; }
-};
+  finally{ S.loading = false; btn.textContent = label; btn.disabled = !S.mediaId; syncRecheck(); }
+}
+$('btnComments').onclick = () => loadComments(false);
+$('btnRecheck').onclick = () => loadComments(true);
 
 // ---------- Manual / demo ----------
 function parseManual(raw){
