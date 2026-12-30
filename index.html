@@ -236,7 +236,7 @@ td.t{word-break:break-word;max-width:340px}
 
 <script>
 const $ = id => document.getElementById(id);
-const S = { base:null, mediaPath:null, owner:'', media:[], mediaId:null, comments:[], followers:null, pool:[], winners:[], drawn:new Set() };
+const S = { base:null, mediaPath:null, owner:'', media:[], mediaId:null, loaded:new Map(), comments:[], followers:null, pool:[], winners:[], drawn:new Set() };
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const norm = u => String(u||'').trim().replace(/^@/,'').toLowerCase();
 function msg(id, text, cls){ const e=$(id); e.textContent=text; e.className='msg'+(cls?' '+cls:''); }
@@ -248,6 +248,7 @@ async function getJSON(url){
     const e = new Error((j.error && j.error.message) || 'HTTP '+r.status);
     // temporary API failures and rate limits: worth another try
     e.retry = r.status>=500 || r.status===429 || !!(j.error && (j.error.is_transient || [1,2,4,17,32,613,80002].includes(j.error.code)));
+    e.code = j.error && j.error.code;
     throw e;
   }
   return j;
@@ -279,7 +280,7 @@ async function fetchAll(path, params, onPage, onWait){
     const next = (j.paging && j.paging.next) || null;
     if (next === url) throw new Error('Instagram повторює ту саму сторінку, список неповний');
     url = next;
-    if (onPage) onPage([...out.values()]);
+    if (onPage) onPage(j.data||[]);
   }
   return [...out.values()];
 }
@@ -310,7 +311,7 @@ $('btnConnect').onclick = async () => {
       }
     }
     msg('msgConnect','Підключено: @'+S.owner+'. Завантажую пости…','ok');
-    S.media = []; S.shown = 0; S.mediaId = null;
+    S.media = []; S.shown = 0; S.mediaId = null; S.loaded = new Map();
     S.mediaNext = apiUrl(S.mediaPath,{fields:'id,caption,permalink,timestamp,media_type,media_url,thumbnail_url,comments_count',limit:24});
     $('secPost').classList.remove('hidden');
     await showMore();
@@ -374,32 +375,82 @@ $('postUrl').oninput = async () => {
 };
 
 // ---------- 2. Comments ----------
+const COMMENT_FIELDS = 'id,text,username,timestamp', MAX_PASSES = 4, REPLY_WORKERS = 5;
+async function loadReplies(parents, failed, onPage, onWait){
+  let i = 0;
+  const worker = async () => {
+    while (i < parents.length){
+      const id = parents[i++].id;
+      try{
+        await fetchAll('/'+id+'/replies',{fields:COMMENT_FIELDS,limit:50}, page=>onPage(page, i), onWait);
+        failed.delete(id);
+      }catch(e){
+        if (e.code !== 100){ i = parents.length; throw e; }
+        failed.add(id);
+      }
+    }
+  };
+  await Promise.all(Array.from({length:REPLY_WORKERS}, worker));
+}
 $('btnComments').onclick = async () => {
   if (S.loading) return;
-  const id = S.mediaId, m = S.media.find(m=>m.id===id), total = m && m.comments_count;
+  const id = S.mediaId, m = S.media.find(m=>m.id===id);
   const btn = $('btnComments'), label = btn.textContent;
   S.loading = true; btn.disabled = true; btn.textContent = 'Завантажую…';
   // no drawing from an old or half-loaded list
   $('secRules').classList.add('hidden'); $('secDraw').classList.add('hidden');
-  let n = 0;
-  const progress = () => `Завантажено ${n}${total ? ' з '+total : ''}`;
+  if (!S.loaded.has(id)) S.loaded.set(id, new Map());
+  const all = S.loaded.get(id), checked = new Set(), failed = new Set();
+  let total = m && m.comments_count, stage = '', active = true;
+  const add = (c, reply) => all.set(c.id, {id:c.id,username:norm(c.username),text:c.text||'',ts:c.timestamp,reply});
+  const progress = () => {
+    let replies = 0; all.forEach(c=>{ if (c.reply) replies++; });
+    return `Коментарів верхнього рівня: ${all.size-replies}, відповідей: ${replies}, разом ${all.size}${total ? ' з '+total : ''}`;
+  };
+  const show = text => { if (active) msg('msgPost', text); };
+  const step = () => show(`${stage}. ${progress()}. Не закривайте сторінку.`);
+  const wait = sec => show(`${progress()}. Instagram тимчасово не відповідає, повторю через ${sec} с…`);
   const samePost = () => { if (S.mediaId !== id) throw new Error('під час завантаження обрано інший пост. Натисніть «Завантажити коментарі» ще раз'); };
+  const runPass = async pass => {
+    stage = `Прохід ${pass}: коментарі`; step();
+    const list = await fetchAll('/'+id+'/comments',{fields:`${COMMENT_FIELDS},replies{${COMMENT_FIELDS}}`,limit:50}, page => {
+      samePost();
+      page.forEach(c=>{ add(c,false); ((c.replies&&c.replies.data)||[]).forEach(r=>add(r,true)); });
+      step();
+    }, wait);
+    const parents = list.filter(c => c.replies || (pass > 1 && !checked.has(c.id)));
+    await loadReplies(parents, failed, (page, done) => {
+      samePost();
+      page.forEach(r=>add(r,true));
+      stage = `Прохід ${pass}: відповіді, гілка ${done} з ${parents.length}`; step();
+    }, wait);
+    parents.forEach(c=>checked.add(c.id));
+    samePost();
+  };
   msg('msgPost','Завантажую коментарі…');
   try{
-    const list = await fetchAll('/'+id+'/comments',{fields:'id,text,username,timestamp,replies{id,text,username,timestamp}',limit:50},
-      cs => { samePost(); n = cs.reduce((k,c)=>k+1+((c.replies&&c.replies.data)||[]).length, 0); msg('msgPost', progress()+'… Не закривайте сторінку.'); },
-      sec => msg('msgPost', `${progress()}. Instagram тимчасово не відповідає, повторю через ${sec} с…`));
-    samePost();
-    S.comments = [];
-    list.forEach(c=>{
-      S.comments.push({id:c.id,username:norm(c.username),text:c.text||'',ts:c.timestamp,reply:false});
-      ((c.replies&&c.replies.data)||[]).forEach(r=>S.comments.push({id:r.id,username:norm(r.username),text:r.text||'',ts:r.timestamp,reply:true}));
-    });
-    const got = S.comments.length;
-    if (total && got < total*0.97) msg('msgPost',`⚠️ Instagram віддав ${got} з ${total} коментарів. Решта може бути прихована, видалена або в довгих гілках відповідей. Перевірте перед розіграшем.`,'err');
-    else msg('msgPost',`Завантажено коментарів: ${got}`+(total && got<total ? ` (Instagram показує ${total}: різниця може бути через приховані коментарі та відповіді)` : ''),'ok');
+    const info = await getJSONRetry(apiUrl('/'+id,{fields:'comments_count'}), wait);
+    if (info.comments_count != null) total = info.comments_count;
+    let stopped = '';
+    for (let pass=1; pass<=MAX_PASSES; pass++){
+      const before = all.size;
+      try{ await runPass(pass); }
+      catch(e){ if (pass === 1 || S.mediaId !== id) throw e; stopped = e.message; break; }
+      if (all.size >= total || (pass > 1 && all.size === before)) break;
+    }
+    active = false;
+    S.comments = [...all.values()];
+    const missing = Math.max(0, (total||0) - all.size), notes = [progress()+'.'];
+    if (missing) notes.push(`Бракує ${missing}: Instagram їх не віддав, вони можуть бути приховані або видалені.`);
+    if (failed.size) notes.push(`Не вдалося прочитати відповіді до ${failed.size} коментарів.`);
+    if (stopped) notes.push(`Повторна перевірка зупинилась: ${stopped}. Натисніть «Завантажити коментарі» ще раз, щоб продовжити.`);
+    const warn = missing > total*0.03 || failed.size || stopped;
+    msg('msgPost', (warn ? '⚠️ ' : '')+notes.join(' ')+(warn ? ' Перевірте перед розіграшем.' : ''), warn ? 'err' : 'ok');
     showRules();
-  }catch(e){ msg('msgPost',`Помилка: ${e.message}. ${n ? progress()+', список неповний, тому розіграш недоступний.' : ''}`,'err'); }
+  }catch(e){
+    active = false;
+    msg('msgPost',`Помилка: ${e.message}. ${all.size ? progress()+'. Список неповний, тому розіграш недоступний. Завантажене збережено: натисніть «Завантажити коментарі» ще раз, щоб продовжити.' : ''}`,'err');
+  }
   finally{ S.loading = false; btn.textContent = label; btn.disabled = !S.mediaId; }
 };
 
@@ -484,8 +535,11 @@ function recompute(){
   } else S.pool = valid.slice();
   const people = new Set(valid.map(c=>c.username)).size;
   msg('msgFollowers', S.followers ? `Список підписників: ${S.followers.size} ніків. Непідписані відсіюються автоматично.` : 'Список підписників не завантажено: підписку переможця перевірите вручну.', S.followers?'ok':'');
+  const replies = S.comments.filter(c=>c.reply).length;
   $('stats').innerHTML = `
     <div class="stat"><b>${S.comments.length}</b><span>усього коментарів</span></div>
+    <div class="stat"><b>${S.comments.length-replies}</b><span>верхнього рівня</span></div>
+    <div class="stat"><b>${replies}</b><span>відповідей</span></div>
     <div class="stat"><b>${valid.length}</b><span>підходять за умовами</span></div>
     <div class="stat"><b>${people}</b><span>унікальних учасників</span></div>
     <div class="stat"><b>${S.pool.length}</b><span>шансів у барабані</span></div>`;
